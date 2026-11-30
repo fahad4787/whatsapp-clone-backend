@@ -1,5 +1,6 @@
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
+import { config } from "../config.js";
 import { prisma } from "../db.js";
 import { requireUser } from "../plugins/auth.js";
 
@@ -33,6 +34,24 @@ async function ensureSeedChannels() {
     },
   });
   void news;
+}
+
+/** Shareable web link for a channel; the app opens it, the browser shows [channelPage]. */
+export function channelShareUrl(slug: string): string {
+  const base = config.publicBaseUrl.replace(/\/+$/, "");
+  return `${base}/c/${encodeURIComponent(slug)}`;
+}
+
+function escapeHtml(raw: string): string {
+  return raw.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+}
+
+/** Landing page for a shared channel link, for phones without the app (or a browser tap). */
+export function channelPage(ch: { name: string; slug: string; description: string | null }): string {
+  const deep = `aivora://channel/${encodeURIComponent(ch.slug)}`;
+  const name = escapeHtml(ch.name);
+  const about = ch.description ? `<p style="color:#444">${escapeHtml(ch.description)}</p>` : "";
+  return `<!doctype html><html><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/><title>${name} · Aivora</title></head><body style="font-family:system-ui;padding:2rem;text-align:center"><h1>${name}</h1>${about}<p><a href="${deep}">Open channel in Aivora</a></p><p style="color:#666;font-size:14px">Install Aivora if the link does nothing.</p></body></html>`;
 }
 
 function slugify(raw: string): string {
@@ -77,6 +96,7 @@ async function toChannelDto(channelId: string, userId: string | null) {
     is_admin: userId != null && ch.ownerId === userId,
     unread_count: 0,
     last_post_preview: last?.text?.slice(0, 120) ?? null,
+    url: channelShareUrl(ch.slug),
   };
 }
 
@@ -106,6 +126,14 @@ async function toPostDto(postId: string, userId: string | null) {
 }
 
 export async function channelRoutes(app: FastifyInstance) {
+  /** Public landing for shared channel links (opens the app via the aivora:// scheme). */
+  app.get("/c/:slug", async (req, reply) => {
+    const slug = String((req.params as { slug?: string }).slug ?? "").trim();
+    const ch = slug ? await prisma.channel.findUnique({ where: { slug } }) : null;
+    if (!ch) return reply.code(404).type("text/html").send("<!doctype html><title>Aivora</title><p>Channel not found.</p>");
+    return reply.type("text/html").send(channelPage(ch));
+  });
+
   app.get("/api/channels", { preHandler: requireUser }, async (req) => {
     await ensureSeedChannels();
     const userId = (req as typeof req & { userId: string }).userId;
