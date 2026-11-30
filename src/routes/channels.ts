@@ -2,6 +2,7 @@ import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import { config } from "../config.js";
 import { prisma } from "../db.js";
+import { realtimeHub } from "../realtime/hub.js";
 import { requireUser } from "../plugins/auth.js";
 
 async function ensureSeedChannels() {
@@ -123,6 +124,31 @@ async function toPostDto(postId: string, userId: string | null) {
     reactions: [...byEmoji.entries()].map(([emoji, count]) => ({ emoji, count })),
     my_reaction: mine,
   };
+}
+
+/**
+ * Push a channel change to everyone who follows it (and its owner) so open channel
+ * screens stay in the same order on every device without refetching.
+ */
+async function broadcastToChannel(
+  channelId: string,
+  frame: { type: string; data: unknown },
+) {
+  const ch = await prisma.channel.findUnique({
+    where: { id: channelId },
+    select: { ownerId: true, followers: { select: { userId: true } } },
+  });
+  if (!ch) return;
+  const ids = new Set(ch.followers.map((f) => f.userId));
+  if (ch.ownerId) ids.add(ch.ownerId);
+  for (const id of ids) realtimeHub.toUser(id, frame);
+}
+
+/** Reaction counts without the viewer's own reaction, for broadcasts. */
+async function broadcastPost(channelId: string, slug: string, postId: string) {
+  const post = await toPostDto(postId, null);
+  if (!post) return;
+  await broadcastToChannel(channelId, { type: "channel.post", data: { slug, post } });
 }
 
 export async function channelRoutes(app: FastifyInstance) {
@@ -253,6 +279,7 @@ export async function channelRoutes(app: FastifyInstance) {
       where: { id: ch.id },
       data: { updatedAt: new Date() },
     });
+    await broadcastPost(ch.id, slug, post.id);
     return reply.code(201).send(await toPostDto(post.id, userId));
   });
 
@@ -314,7 +341,53 @@ export async function channelRoutes(app: FastifyInstance) {
         create: { postId, userId, emoji: parsed.data.emoji },
         update: { emoji: parsed.data.emoji },
       });
+      await broadcastPost(ch.id, slug, postId);
       return toPostDto(postId, userId);
+    },
+  );
+
+  app.delete(
+    "/api/channels/:slug/posts/:postId/reaction",
+    { preHandler: requireUser },
+    async (req, reply) => {
+      const userId = (req as typeof req & { userId: string }).userId;
+      const { slug, postId } = req.params as { slug: string; postId: string };
+      const ch = await prisma.channel.findUnique({ where: { slug } });
+      if (!ch) return reply.code(404).send({ error: "not_found" });
+      const post = await prisma.channelPost.findFirst({
+        where: { id: postId, channelId: ch.id, deletedAt: null },
+      });
+      if (!post) return reply.code(404).send({ error: "not_found" });
+      await prisma.channelPostReaction.deleteMany({ where: { postId, userId } });
+      await broadcastPost(ch.id, slug, postId);
+      return toPostDto(postId, userId);
+    },
+  );
+
+  app.delete(
+    "/api/channels/:slug/posts/:postId",
+    { preHandler: requireUser },
+    async (req, reply) => {
+      const userId = (req as typeof req & { userId: string }).userId;
+      const { slug, postId } = req.params as { slug: string; postId: string };
+      const ch = await prisma.channel.findUnique({ where: { slug } });
+      if (!ch) return reply.code(404).send({ error: "not_found" });
+      const post = await prisma.channelPost.findFirst({
+        where: { id: postId, channelId: ch.id, deletedAt: null },
+      });
+      if (!post) return reply.code(404).send({ error: "not_found" });
+      // Owned channels: only the owner. Seed channels (no owner): only the post's author.
+      const allowed = ch.ownerId ? ch.ownerId === userId : post.authorId === userId;
+      if (!allowed) return reply.code(403).send({ error: "forbidden" });
+      await prisma.channelPost.update({
+        where: { id: postId },
+        data: { deletedAt: new Date() },
+      });
+      await broadcastToChannel(ch.id, {
+        type: "channel.post_deleted",
+        data: { slug, post_id: postId },
+      });
+      return reply.code(204).send();
     },
   );
 
