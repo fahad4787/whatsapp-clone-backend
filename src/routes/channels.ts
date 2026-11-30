@@ -96,9 +96,33 @@ async function toChannelDto(channelId: string, userId: string | null) {
     muted: follow?.muted ?? false,
     is_admin: userId != null && ch.ownerId === userId,
     unread_count: 0,
-    last_post_preview: last?.text?.slice(0, 120) ?? null,
+    last_post_preview: last ? postPreview(last.text, last.attachment)?.slice(0, 120) ?? null : null,
     url: channelShareUrl(ch.slug),
   };
+}
+
+const postAttachmentSchema = z.object({
+  key: z.string().min(1).max(200),
+  url: z.string().url().max(2000),
+  mime: z.string().min(3).max(100).optional(),
+  size: z.number().int().nonnegative().optional(),
+  name: z.string().max(200).optional(),
+  width: z.number().int().nonnegative().optional(),
+  height: z.number().int().nonnegative().optional(),
+  duration: z.number().int().nonnegative().optional(),
+  thumbnail_url: z.string().url().max(2000).optional(),
+  thumbnail_key: z.string().max(200).optional(),
+});
+
+/** Text for list previews; media-only posts read like chat ("Photo", "Voice message"). */
+function postPreview(text: string, attachment: unknown): string | null {
+  if (text.trim()) return text;
+  const mime = (attachment as { mime?: string } | null)?.mime ?? "";
+  if (!attachment) return null;
+  if (mime.startsWith("image/")) return "Photo";
+  if (mime.startsWith("video/")) return "Video";
+  if (mime.startsWith("audio/")) return "Voice message";
+  return "Document";
 }
 
 async function toPostDto(postId: string, userId: string | null) {
@@ -117,6 +141,7 @@ async function toPostDto(postId: string, userId: string | null) {
   return {
     id: post.id,
     text: post.text,
+    attachment: post.attachment ?? null,
     created_at: post.createdAt.toISOString(),
     edited_at: null,
     deleted: false,
@@ -257,7 +282,11 @@ export async function channelRoutes(app: FastifyInstance) {
     const userId = (req as typeof req & { userId: string }).userId;
     const { slug } = req.params as { slug: string };
     const parsed = z
-      .object({ text: z.string().trim().min(1).max(4000) })
+      .object({
+        text: z.string().trim().max(4000).optional(),
+        attachment: postAttachmentSchema.optional(),
+      })
+      .refine((b) => Boolean(b.text) || Boolean(b.attachment), { message: "empty_post" })
       .safeParse(req.body ?? {});
     if (!parsed.success) {
       return reply.code(400).send({ error: "invalid_body" });
@@ -272,7 +301,8 @@ export async function channelRoutes(app: FastifyInstance) {
       data: {
         channelId: ch.id,
         authorId: userId,
-        text: parsed.data.text,
+        text: parsed.data.text ?? "",
+        attachment: parsed.data.attachment ?? undefined,
       },
     });
     await prisma.channel.update({

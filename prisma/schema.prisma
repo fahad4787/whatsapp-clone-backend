@@ -630,6 +630,8 @@ model ChannelPost {
   channel   Channel   @relation(fields: [channelId], references: [id], onDelete: Cascade)
   authorId  String?
   text      String
+  /// Photo, video, document or voice note (AttachmentDto shape), like Message.attachment.
+  attachment Json?
   viewCount Int       @default(0)
   deletedAt DateTime?
   createdAt DateTime  @default(now())
