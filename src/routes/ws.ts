@@ -3,7 +3,7 @@ import type { WebSocket } from "ws";
 import { z } from "zod";
 import { verifyAccessToken } from "../auth/jwt.js";
 import { prisma } from "../db.js";
-import { broadcastUserPresence, onlineMemberIds } from "../presenceBroadcast.js";
+import { broadcastUserPresence, presenceSnapshot } from "../presenceBroadcast.js";
 import { realtimeHub, type RealtimeFrame } from "../realtime/hub.js";
 
 async function assertMember(conversationId: string, userId: string) {
@@ -23,6 +23,11 @@ function tokenFromRequest(req: { headers: { authorization?: string }; query: unk
 }
 
 export async function wsRoutes(app: FastifyInstance) {
+  // Terminate sockets of clients that vanished without a close frame, so peers see them go
+  // offline within ~30 s instead of after a TCP timeout (minutes).
+  const stopHeartbeat = realtimeHub.startHeartbeat();
+  app.addHook("onClose", async () => stopHeartbeat());
+
   app.get("/ws", { websocket: true }, (socket: WebSocket, req) => {
     const token = tokenFromRequest(req);
     if (!token) {
@@ -40,6 +45,9 @@ export async function wsRoutes(app: FastifyInstance) {
 
     const wasOffline = !realtimeHub.isOnline(userId);
     realtimeHub.attach(socket, userId);
+    // Any sign of life keeps the socket through the next heartbeat sweep.
+    socket.on("pong", () => realtimeHub.markAlive(socket));
+    socket.on("ping", () => realtimeHub.markAlive(socket));
     realtimeHub.send(socket, { type: "auth.ok", data: { user_id: userId } });
     // First socket for this user → app is in foreground / online.
     if (wasOffline) {
@@ -47,6 +55,7 @@ export async function wsRoutes(app: FastifyInstance) {
     }
 
     socket.on("message", (raw: WebSocket.RawData) => {
+      realtimeHub.markAlive(socket);
       void (async () => {
         let frame: RealtimeFrame;
         try {
@@ -77,17 +86,29 @@ export async function wsRoutes(app: FastifyInstance) {
           }
           realtimeHub.joinRoom(socket, parsed.data.conversation_id);
           // Snapshot of who has the app open (not merely who has this chat open).
-          const onlineIds = await onlineMemberIds(parsed.data.conversation_id);
           realtimeHub.send(socket, {
             type: "presence_snapshot",
-            data: {
-              conversation_id: parsed.data.conversation_id,
-              online_user_ids: onlineIds,
-            },
+            data: await presenceSnapshot(parsed.data.conversation_id, userId),
           });
           realtimeHub.send(socket, {
             type: "joined",
             data: { conversation_id: parsed.data.conversation_id },
+          });
+          return;
+        }
+
+        // Presence refresh without joining the room (contact info screen, periodic re-sync):
+        // joining would mark the chat "open" and mute its pushes.
+        if (type === "presence_query") {
+          const parsed = z
+            .object({ conversation_id: z.string().min(1) })
+            .safeParse(frame.data);
+          if (!parsed.success) return;
+          const member = await assertMember(parsed.data.conversation_id, userId);
+          if (!member) return;
+          realtimeHub.send(socket, {
+            type: "presence_snapshot",
+            data: await presenceSnapshot(parsed.data.conversation_id, userId),
           });
           return;
         }

@@ -47,6 +47,66 @@ export async function canSeePresence(
   return true;
 }
 
+export type PresenceVisibility = { online: boolean; lastSeen: boolean };
+
+type PrivacyRow = { id: string; lastSeenPrivacy: string; onlinePrivacy: string };
+
+function presenceSetting(u: PrivacyRow, kind: "last_seen" | "online"): string {
+  if (kind === "last_seen") return u.lastSeenPrivacy;
+  return u.onlinePrivacy === "same_as_last_seen" ? u.lastSeenPrivacy : u.onlinePrivacy;
+}
+
+/**
+ * Batched [canSeePresence] (same reciprocal rules) for many (target, viewer) pairs, plus
+ * blocks either way (blocked = nothing visible, as in the conversation DTO).
+ * Three queries total. Result key: `${targetId}|${viewerId}`.
+ */
+export async function presenceVisibility(
+  pairs: Array<{ targetId: string; viewerId: string }>,
+): Promise<Map<string, PresenceVisibility>> {
+  const out = new Map<string, PresenceVisibility>();
+  const list = pairs.filter((p) => p.targetId !== p.viewerId);
+  if (list.length === 0) return out;
+  const ids = [...new Set(list.flatMap((p) => [p.targetId, p.viewerId]))];
+  const keyOf = (a: string, b: string) => [a, b].sort().join(":");
+  const [users, blocks, directs] = await Promise.all([
+    prisma.user.findMany({
+      where: { id: { in: ids } },
+      select: { id: true, lastSeenPrivacy: true, onlinePrivacy: true },
+    }),
+    prisma.block.findMany({
+      where: { blockerId: { in: ids }, blockedId: { in: ids } },
+      select: { blockerId: true, blockedId: true },
+    }),
+    prisma.conversation.findMany({
+      where: { directKey: { in: [...new Set(list.map((p) => keyOf(p.targetId, p.viewerId)))] } },
+      select: { directKey: true },
+    }),
+  ]);
+  const byId = new Map(users.map((u) => [u.id, u as PrivacyRow]));
+  const blocked = new Set(blocks.map((b) => keyOf(b.blockerId, b.blockedId)));
+  const direct = new Set(directs.map((d) => d.directKey));
+  for (const { targetId, viewerId } of list) {
+    const key = `${targetId}|${viewerId}`;
+    const target = byId.get(targetId);
+    const viewer = byId.get(viewerId);
+    if (!target || !viewer || blocked.has(keyOf(targetId, viewerId))) {
+      out.set(key, { online: false, lastSeen: false });
+      continue;
+    }
+    const allow = (kind: "last_seen" | "online") => {
+      const t = presenceSetting(target, kind);
+      const v = presenceSetting(viewer, kind);
+      if (t === "nobody" || v === "nobody") return false;
+      if (t === "everyone" && v === "everyone") return true;
+      if (t === "contacts" || v === "contacts") return direct.has(keyOf(targetId, viewerId));
+      return true;
+    };
+    out.set(key, { online: allow("online"), lastSeen: allow("last_seen") });
+  }
+  return out;
+}
+
 export async function touchLastSeen(userId: string) {
   await prisma.user.update({
     where: { id: userId },

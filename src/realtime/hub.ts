@@ -15,9 +15,12 @@ class RealtimeHub {
   private readonly meta = new Map<WebSocket, SocketMeta>();
   private readonly byUser = new Map<string, Set<WebSocket>>();
   private readonly rooms = new Map<string, Set<WebSocket>>();
+  /** Sockets that showed life (pong / ping / message) since the last heartbeat sweep. */
+  private readonly alive = new Set<WebSocket>();
 
   attach(socket: WebSocket, userId: string) {
     this.meta.set(socket, { userId, rooms: new Set() });
+    this.alive.add(socket);
     let set = this.byUser.get(userId);
     if (!set) {
       set = new Set();
@@ -33,6 +36,7 @@ class RealtimeHub {
       this.leaveRoom(socket, room);
     }
     this.meta.delete(socket);
+    this.alive.delete(socket);
     const set = this.byUser.get(info.userId);
     if (set) {
       set.delete(socket);
@@ -125,8 +129,43 @@ class RealtimeHub {
     }
   }
 
+  markAlive(socket: WebSocket) {
+    if (this.meta.has(socket)) this.alive.add(socket);
+  }
+
+  /**
+   * Drop sockets whose client vanished without a close frame (network loss, process killed).
+   * Without this the TCP connection lingers for minutes and peers keep seeing "online".
+   * Each sweep pings every socket; one that stayed silent for a whole interval is terminated,
+   * which fires its "close" handler (offline broadcast + last_seen_at). Dead peers are
+   * detected within 1–2 intervals.
+   */
+  startHeartbeat(intervalMs = 15_000): () => void {
+    const timer = setInterval(() => {
+      for (const socket of [...this.meta.keys()]) {
+        if (!this.alive.has(socket)) {
+          try {
+            socket.terminate();
+          } catch {
+            // already gone
+          }
+          continue;
+        }
+        this.alive.delete(socket);
+        try {
+          socket.ping();
+        } catch {
+          // closing; the close handler cleans up
+        }
+      }
+    }, intervalMs);
+    timer.unref?.();
+    return () => clearInterval(timer);
+  }
+
   /** For tests — wipe state between cases. */
   reset() {
+    this.alive.clear();
     this.meta.clear();
     this.byUser.clear();
     this.rooms.clear();
