@@ -1,5 +1,6 @@
 import type { Conversation, ConversationMember, Message, User } from "@prisma/client";
 import { prisma } from "./db.js";
+import { contactNameMap, nameFor } from "./contacts.js";
 import { toMessageDto } from "./messages.js";
 import { toUserDto } from "./profile.js";
 
@@ -108,8 +109,23 @@ export async function toConversationDtoAsync(
     conv.type === "DIRECT"
       ? conv.members.find((m) => m.userId !== viewerId)?.userId
       : undefined;
-  const flags = await blockFlagsForDirect(viewerId, peerId);
+  const [flags, names] = await Promise.all([
+    blockFlagsForDirect(viewerId, peerId),
+    contactNameMap(viewerId),
+  ]);
   const dto = toConversationDto(conv, viewerId, unreadCount, flags);
+  // Unsaved people show only their number; saved ones show the name the viewer saved.
+  if (dto.peer && peerId) {
+    const peerUser = conv.members.find((m) => m.userId === peerId)!.user;
+    const label = nameFor(names, peerUser);
+    dto.peer.display_name = label;
+    dto.title = label;
+  }
+  for (const m of dto.members) {
+    if (m.user.id !== viewerId) {
+      m.user.display_name = nameFor(names, { id: m.user.id, phone: m.user.phone });
+    }
+  }
   // Profile photo / About privacy (target's setting; "contacts" = shares a direct chat).
   const others = conv.members.map((m) => m.user).filter((u) => u.id !== viewerId);
   const directs = await prisma.conversation.findMany({

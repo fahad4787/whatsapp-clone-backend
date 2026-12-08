@@ -1,6 +1,7 @@
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import { prisma } from "../db.js";
+import { contactNameMap } from "../contacts.js";
 import { requireUser } from "../plugins/auth.js";
 import { realtimeHub } from "../realtime/hub.js";
 import { toStatusItemDto, toStatusRowDto } from "../status.js";
@@ -101,8 +102,13 @@ export async function statusRoutes(app: FastifyInstance) {
       });
     }
 
+    const names = await contactNameMap(userId);
     const peerRows = [...byAuthor.entries()]
-      .map(([, list]) => toStatusRowDto(list[0]!.user, list, userId))
+      .map(([, list]) => {
+        const row = toStatusRowDto(list[0]!.user, list, userId);
+        row.user.display_name = names.get(row.user.id) ?? row.user.phone;
+        return row;
+      })
       .sort((a, b) => (b.latest_at ?? "").localeCompare(a.latest_at ?? ""));
 
     items.push(...peerRows);
@@ -167,8 +173,16 @@ export async function statusRoutes(app: FastifyInstance) {
       audienceIds,
     });
     const row = toStatusRowDto(created.user, [created], userId);
+    const saved = await prisma.contact.findMany({
+      where: { ownerId: { in: [...recipients] }, contactUserId: userId },
+      select: { ownerId: true, name: true },
+    });
+    const savedAs = new Map(saved.map((c) => [c.ownerId, c.name]));
     for (const peerId of recipients) {
-      realtimeHub.toUser(peerId, { type: "status.new", data: row });
+      realtimeHub.toUser(peerId, {
+        type: "status.new",
+        data: { ...row, user: { ...row.user, display_name: savedAs.get(peerId) ?? row.user.phone } },
+      });
     }
 
     return reply.code(201).send(item);
@@ -215,6 +229,7 @@ export async function statusRoutes(app: FastifyInstance) {
     if (!status || status.userId !== userId) {
       return reply.code(404).send({ error: "not_found" });
     }
+    const viewerNames = await contactNameMap(userId);
     const views = await prisma.statusView.findMany({
       where: { statusId: id },
       include: { user: true },
@@ -222,7 +237,7 @@ export async function statusRoutes(app: FastifyInstance) {
     });
     return {
       items: views.map((v) => ({
-        user: toUserDto(v.user),
+        user: { ...toUserDto(v.user), display_name: viewerNames.get(v.userId) ?? v.user.phone },
         created_at: v.createdAt.toISOString(),
         seen_at: v.seenAt.toISOString(),
         reaction: v.reaction,

@@ -1,5 +1,6 @@
 import type { FastifyInstance } from "fastify";
 import { prisma } from "../db.js";
+import { contactNameMap, nameFor } from "../contacts.js";
 import { canOpenProfileLink } from "../privacy.js";
 import { requireUser } from "../plugins/auth.js";
 import { toUserDto } from "../profile.js";
@@ -53,6 +54,12 @@ export async function peopleRoutes(app: FastifyInstance) {
       memberships: { some: { conversation: { members: { some: { userId } } } } },
     };
     const base = { id: { not: userId }, bannedAt: null };
+    const names = await contactNameMap(userId);
+    const dtoOf = (u: Parameters<typeof toUserDto>[0]) => ({
+      ...toUserDto(u),
+      display_name: nameFor(names, u),
+      saved: names.has(u.id),
+    });
 
     if (!raw) {
       const users = await prisma.user.findMany({
@@ -60,7 +67,7 @@ export async function peopleRoutes(app: FastifyInstance) {
         orderBy,
         take: limit,
       });
-      return { items: users.map(toUserDto) };
+      return { items: users.map(dtoOf) };
     }
 
     const byNumber = digits.length >= 7 ? [{ phone: { contains: digits } }] : [];
@@ -81,6 +88,6 @@ export async function peopleRoutes(app: FastifyInstance) {
       orderBy,
       take: limit,
     });
-    return { items: users.map(toUserDto) };
+    return { items: users.map(dtoOf) };
   });
 }

@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import { prisma } from "../db.js";
+import { contactNameMap } from "../contacts.js";
 import { livekitConfigured, livekitUrl, mintLivekitToken } from "../livekit.js";
 import { messageInclude, toMessageDto } from "../messages.js";
 import { requireUser } from "../plugins/auth.js";
@@ -33,7 +34,37 @@ function durationSeconds(call: { answeredAt: Date | null; endedAt: Date | null }
   return Math.max(0, Math.round((call.endedAt.getTime() - call.answeredAt.getTime()) / 1000));
 }
 
-function toCallDto(call: NonNullable<CallRow>) {
+/** calleeId -> the name that callee saved for the call's initiator (absent if unsaved). */
+async function callerNamesFor(calleeIds: string[], initiatorId: string): Promise<Map<string, string>> {
+  const rows = await prisma.contact.findMany({
+    where: { ownerId: { in: calleeIds }, contactUserId: initiatorId },
+    select: { ownerId: true, name: true },
+  });
+  return new Map(rows.map((r) => [r.ownerId, r.name]));
+}
+
+function initiatorNameFor(byCallee: Map<string, string>, calleeId: string, initiatorId: string) {
+  const n = byCallee.get(calleeId);
+  return new Map<string, string>(n ? [[initiatorId, n]] : []);
+}
+
+function toCallDto(
+  call: NonNullable<CallRow>,
+  view?: { viewerId: string; names: Map<string, string> },
+) {
+  const dto = toCallDtoRaw(call);
+  if (view) {
+    for (const p of dto.participants) {
+      if (p.user_id !== view.viewerId) p.user.display_name = view.names.get(p.user_id) ?? p.user.phone;
+    }
+    if (dto.caller && dto.initiator_id !== view.viewerId) {
+      dto.caller.name = view.names.get(dto.initiator_id) ?? call.initiator.phone;
+    }
+  }
+  return dto;
+}
+
+function toCallDtoRaw(call: NonNullable<CallRow>) {
   return {
     id: call.id,
     kind: call.kind,
@@ -321,10 +352,11 @@ export async function createAndRingCall(opts: {
     ringTargets.push(calleeId);
   }
 
+  const callerNameFor = await callerNamesFor(ringTargets, full.initiatorId);
   for (const calleeId of ringTargets) {
     realtimeHub.toUser(calleeId, {
       type: "call.incoming",
-      data: toCallDto(full),
+      data: toCallDto(full, { viewerId: calleeId, names: initiatorNameFor(callerNameFor, calleeId, full.initiatorId) }),
     });
   }
   if (ringTargets.length > 0) {
@@ -332,7 +364,8 @@ export async function createAndRingCall(opts: {
       calleeIds: ringTargets,
       callId: full.id,
       media: full.media.toLowerCase(),
-      callerName: full.initiator.displayName || full.initiator.phone || "Aivora",
+      callerName: full.initiator.phone || "Aivora",
+      callerNameFor,
       conversationId: full.conversationId,
       initiatorId: full.initiatorId,
     }).catch(() => undefined);
@@ -439,14 +472,15 @@ export async function callRoutes(app: FastifyInstance) {
       },
     });
 
+    const names = await contactNameMap(userId);
     return {
       items: rows.map((call) => {
-        const dto = toCallDto(call);
+        const dto = toCallDto(call, { viewerId: userId, names });
         const peer = call.participants.find((p) => p.userId !== userId)?.user;
         const peerName =
           call.conversation?.type === "GROUP"
             ? call.conversation.title || "Group"
-            : peer?.displayName || peer?.phone || dto.caller?.name || "Unknown";
+            : (peer ? names.get(peer.id) ?? peer.phone : undefined) || dto.caller?.name || "Unknown";
         const outgoing = call.initiatorId === userId;
         const missed =
           !outgoing &&
@@ -535,14 +569,19 @@ export async function callRoutes(app: FastifyInstance) {
     const after = await loadCall(id);
     if (!after) return reply.code(500).send({ error: "invite_failed" });
 
+    const callerNameFor = await callerNamesFor(targets, after.initiatorId);
     for (const u of targets) {
-      realtimeHub.toUser(u, { type: "call.incoming", data: toCallDto(after) });
+      realtimeHub.toUser(u, {
+        type: "call.incoming",
+        data: toCallDto(after, { viewerId: u, names: initiatorNameFor(callerNameFor, u, after.initiatorId) }),
+      });
     }
     void notifyIncomingCall({
       calleeIds: targets,
       callId: after.id,
       media: after.media.toLowerCase(),
-      callerName: after.initiator.displayName || after.initiator.phone || "Aivora",
+      callerName: after.initiator.phone || "Aivora",
+      callerNameFor,
       conversationId: after.conversationId,
       initiatorId: after.initiatorId,
     }).catch(() => undefined);

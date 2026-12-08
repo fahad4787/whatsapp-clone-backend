@@ -83,6 +83,8 @@ model User {
   reportsAgainst  Report[]             @relation("ReportsAgainst")
   blocksCreated   Block[]              @relation("BlocksCreated")
   blocksReceived  Block[]              @relation("BlocksReceived")
+  contactsOwned   Contact[]            @relation("ContactsOwned")
+  contactOf       Contact[]            @relation("ContactOf")
   callsInitiated  Call[]               @relation("CallsInitiated")
   callParticipants CallParticipant[]
   callLinksCreated CallLink[]          @relation("CallLinksCreated")
@@ -700,4 +702,19 @@ model UploadedFile {
   mime      String
   data      Bytes
   createdAt DateTime @default(now())
+}
+
+/// A person the owner saved by name (WhatsApp-style). Unsaved peers show only their number.
+model Contact {
+  id            String   @id @default(cuid())
+  ownerId       String
+  owner         User     @relation("ContactsOwned", fields: [ownerId], references: [id], onDelete: Cascade)
+  contactUserId String
+  contactUser   User     @relation("ContactOf", fields: [contactUserId], references: [id], onDelete: Cascade)
+  name          String
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  @@unique([ownerId, contactUserId])
+  @@index([ownerId])
 }

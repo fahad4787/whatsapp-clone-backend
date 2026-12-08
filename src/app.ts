@@ -33,6 +33,7 @@ import { messageRoutes } from "./routes/messages.js";
 import { mediaRoutes } from "./routes/media.js";
 import { deviceRoutes } from "./routes/devices.js";
 import { peopleRoutes } from "./routes/people.js";
+import { contactRoutes } from "./routes/contacts.js";
 import { listRoutes } from "./routes/lists.js";
 import { reportRoutes } from "./routes/reports.js";
 import { blockRoutes } from "./routes/blocks.js";
@@ -133,6 +134,7 @@ export async function buildApp() {
   await app.register(mediaRoutes);
   await app.register(deviceRoutes);
   await app.register(peopleRoutes);
+  await app.register(contactRoutes);
   await app.register(listRoutes);
   await app.register(reportRoutes);
   await app.register(blockRoutes);

@@ -94,6 +94,11 @@ export async function broadcastProfileUpdate(userId: string) {
       select: { directKey: true },
     });
     const contactKeys = new Set(directs.map((d) => d.directKey));
+    const savedRows = await prisma.contact.findMany({
+      where: { ownerId: { in: peers.map((p) => p.userId) }, contactUserId: userId },
+      select: { ownerId: true, name: true },
+    });
+    const savedAs = new Map(savedRows.map((c) => [c.ownerId, c.name]));
     for (const p of peers) {
       if (!realtimeHub.isOnline(p.userId)) continue;
       const isContact = contactKeys.has([userId, p.userId].sort().join(":"));
@@ -102,7 +107,7 @@ export async function broadcastProfileUpdate(userId: string) {
         type: "profile",
         data: {
           user_id: userId,
-          display_name: user.displayName,
+          display_name: savedAs.get(p.userId) ?? user.phone,
           about: ok(user.aboutPrivacy) ? user.about : null,
           avatar_url: ok(user.profilePhotoPrivacy) ? user.avatarUrl : null,
         },

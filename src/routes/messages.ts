@@ -2,6 +2,7 @@ import type { FastifyInstance } from "fastify";
 import { Prisma } from "@prisma/client";
 import { z } from "zod";
 import { prisma } from "../db.js";
+import { contactNameMap } from "../contacts.js";
 import { isBlockedEitherWay, notSuppressedFor } from "../blocks.js";
 import { firstUrlInText, unfurlUrl } from "../linkPreview.js";
 import { messageTypeFromMime, previewForType } from "../mediaTypes.js";
@@ -16,6 +17,7 @@ import {
 } from "../messages.js";
 import { allowReadReceipts } from "../privacy.js";
 import { requireUser } from "../plugins/auth.js";
+import { canViewerSeeStatus } from "../statusPrivacy.js";
 import { realtimeHub } from "../realtime/hub.js";
 import { notifyNewMessage } from "../push/fcm.js";
 import type { MessageType } from "@prisma/client";
@@ -227,6 +229,7 @@ export async function messageRoutes(app: FastifyInstance) {
         as_document: z.boolean().optional(),
         view_once: z.boolean().optional(),
         attachment: attachmentSchema,
+        reply_to_status: z.string().min(1).optional().nullable(),
         reply_to: z
           .object({ id: z.string().min(1) })
           .optional()
@@ -331,6 +334,31 @@ export async function messageRoutes(app: FastifyInstance) {
       replyToId = parent.id;
     }
 
+    // Reply to / like of a status: keep a snapshot so the chat can show the status above the message.
+    let statusReply: Prisma.InputJsonValue | undefined;
+    if (parsed.data.reply_to_status) {
+      const st = await prisma.status.findUnique({ where: { id: parsed.data.reply_to_status } });
+      if (st && st.expiresAt.getTime() > Date.now() && st.userId !== userId) {
+        const ok = await canViewerSeeStatus({
+          authorId: st.userId,
+          viewerId: userId,
+          audience: st.audience,
+          audienceIds: st.audienceIds,
+        });
+        if (ok) {
+          const sa = (st.attachment ?? {}) as Record<string, unknown>;
+          statusReply = {
+            id: st.id,
+            author_id: st.userId,
+            kind: st.kind,
+            text: st.text ?? null,
+            background: st.background ?? null,
+            url: (sa.thumbnail_url as string | undefined) ?? (st.kind === "image" ? (sa.url as string | undefined) : undefined) ?? null,
+          };
+        }
+      }
+    }
+
     const att = parsed.data.attachment;
     let msgType: MessageType = att ? messageTypeFromMime(att.mime) : "TEXT";
     // "Send as document": keep photos/videos as plain files (no media bubble).
@@ -376,6 +404,10 @@ export async function messageRoutes(app: FastifyInstance) {
           if (card) preview = card;
         }
       }
+    }
+
+    if (statusReply && msgType === "TEXT") {
+      payload = { status_reply: statusReply };
     }
 
     const ttl = conv?.disappearingSeconds ?? 0;
@@ -781,7 +813,8 @@ export async function messageRoutes(app: FastifyInstance) {
       where: { id: { in: receipts.map((r) => r.userId) } },
       select: { id: true, displayName: true, phone: true },
     });
-    const nameOf = new Map(users.map((u) => [u.id, u.displayName || u.phone]));
+    const saved = await contactNameMap(userId);
+    const nameOf = new Map(users.map((u) => [u.id, saved.get(u.id) || u.phone]));
     const entry = (r: { userId: string }, at: Date) => ({
       user_id: r.userId,
       display_name: nameOf.get(r.userId) ?? null,

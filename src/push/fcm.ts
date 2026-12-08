@@ -77,7 +77,7 @@ export async function notifyNewMessage(opts: {
   if (!fcmEnabled() || !app) return;
   const msg = app;
 
-  const [devices, conv, sender] = await Promise.all([
+  const [devices, conv, sender, saved] = await Promise.all([
     prisma.device.findMany({
       where: {
         userId: { in: [...notifyUserIds, ...silentUserIds] },
@@ -91,23 +91,37 @@ export async function notifyNewMessage(opts: {
     }),
     prisma.user.findUnique({
       where: { id: opts.senderId },
-      select: { displayName: true, avatarUrl: true },
+      select: { phone: true, avatarUrl: true },
+    }),
+    prisma.contact.findMany({
+      where: { ownerId: { in: notifyUserIds }, contactUserId: opts.senderId },
+      select: { ownerId: true, name: true },
     }),
   ]);
+  const savedAs = new Map(saved.map((c) => [c.ownerId, c.name]));
   const loud = new Set(notifyUserIds);
   const tokensFor = (pred: (uid: string) => boolean) =>
     devices
       .filter((d) => pred(d.userId))
       .map((d) => d.pushToken)
       .filter((t): t is string => Boolean(t));
-  const tokens = tokensFor((u) => loud.has(u));
   const silentTokens = tokensFor((u) => !loud.has(u));
 
   const preview = opts.preview.slice(0, 180);
   const isGroup = conv?.type === "GROUP";
-  const title = (isGroup ? conv?.title : sender?.displayName) || "Aivora";
   const avatar = (isGroup ? conv?.avatarUrl : sender?.avatarUrl) || "";
-  const body = isGroup && sender?.displayName ? `${sender.displayName}: ${preview}` : preview;
+  // Unsaved senders show as their number; saved ones as the name each recipient chose.
+  const loudGroups = new Map<string, { title: string; body: string; tokens: string[] }>();
+  for (const d of devices) {
+    if (!d.pushToken || !loud.has(d.userId)) continue;
+    const senderName = savedAs.get(d.userId) || sender?.phone || "";
+    const title = (isGroup ? conv?.title : senderName) || "Aivora";
+    const body = isGroup && senderName ? `${senderName}: ${preview}` : preview;
+    const key = `${title}\u0000${body}`;
+    const g = loudGroups.get(key) ?? { title, body, tokens: [] };
+    g.tokens.push(d.pushToken);
+    loudGroups.set(key, g);
+  }
   const dead: string[] = [];
   const collect = (res: BatchResponse, list: string[]) =>
     res.responses.forEach((r, i) => {
@@ -132,25 +146,25 @@ export async function notifyNewMessage(opts: {
         .then((r) => collect(r, silentTokens)),
     );
   }
-  if (tokens.length > 0) {
-    // Data-only on purpose: with a `notification` block Android draws a plain app-icon
-    // notification itself when the app is closed, so the contact's photo/name can't be used.
+  // Data-only on purpose: with a `notification` block Android draws a plain app-icon
+  // notification itself when the app is closed, so the contact's photo/name can't be used.
+  for (const g of loudGroups.values()) {
     sends.push(
       getMessaging(msg)
         .sendEachForMulticast({
-          tokens,
+          tokens: g.tokens,
           data: {
             type: "message",
             conversation_id: opts.conversationId,
             message_id: opts.messageId,
-            title,
-            preview: body,
+            title: g.title,
+            preview: g.body,
             avatar_url: avatar,
             is_group: isGroup ? "1" : "0",
           },
           android: { priority: "high", ttl: 120_000 },
         })
-        .then((r) => collect(r, tokens)),
+        .then((r) => collect(r, g.tokens)),
     );
   }
   await Promise.all(sends);
@@ -165,6 +179,8 @@ export async function notifyIncomingCall(opts: {
   callId: string;
   media: string;
   callerName: string;
+  /** calleeId -> name that callee saved for the caller; others see `callerName` (the number). */
+  callerNameFor?: Map<string, string>;
   conversationId: string | null;
   initiatorId?: string | null;
 }) {
@@ -176,7 +192,7 @@ export async function notifyIncomingCall(opts: {
       userId: { in: offlineIds },
       pushToken: { not: null },
     },
-    select: { pushToken: true },
+    select: { pushToken: true, userId: true },
   });
   const tokens = devices
     .map((d) => d.pushToken)
@@ -192,42 +208,47 @@ export async function notifyIncomingCall(opts: {
   }
 
   const media = opts.media === "video" ? "video" : "audio";
-  const body =
-    media === "video"
-      ? `${opts.callerName} is video calling…`
-      : `${opts.callerName} is calling…`;
+  // Each callee sees the name they saved for the caller, else the caller's number.
+  const byName = new Map<string, string[]>();
+  for (const d of devices) {
+    if (!d.pushToken) continue;
+    const name = opts.callerNameFor?.get(d.userId) ?? opts.callerName;
+    byName.set(name, [...(byName.get(name) ?? []), d.pushToken]);
+  }
 
   // Data-only on purpose: with a `notification` block, Android shows a plain notification
   // itself when the app is closed and never calls onMessageReceived, so the phone would
   // not ring, show the call screen, or report "Ringing" back to the caller.
-  const res: BatchResponse = await getMessaging(app).sendEachForMulticast({
-    tokens,
-    data: {
-      type: "call",
-      call_id: opts.callId,
-      media,
-      caller_name: opts.callerName.slice(0, 80),
-      conversation_id: opts.conversationId ?? "",
-      initiator_id: opts.initiatorId ?? "",
-      title: "Incoming call",
-      preview: body,
-    },
-    android: {
-      priority: "high",
-      // A call stops ringing after 60s server-side; don't deliver it to a phone that comes online later.
-      ttl: 60_000,
-    },
-  });
-
-  res.responses.forEach((r, i) => {
-    if (!r.success && r.error?.code === "messaging/registration-token-not-registered") {
-      const token = tokens[i];
-      void prisma.device.updateMany({
-        where: { pushToken: token },
-        data: { pushToken: null },
-      });
-    }
-  });
+  for (const [callerName, groupTokens] of byName) {
+    const body =
+      media === "video" ? `${callerName} is video calling…` : `${callerName} is calling…`;
+    const res: BatchResponse = await getMessaging(app).sendEachForMulticast({
+      tokens: groupTokens,
+      data: {
+        type: "call",
+        call_id: opts.callId,
+        media,
+        caller_name: callerName.slice(0, 80),
+        conversation_id: opts.conversationId ?? "",
+        initiator_id: opts.initiatorId ?? "",
+        title: "Incoming call",
+        preview: body,
+      },
+      android: {
+        priority: "high",
+        // A call stops ringing after 60s server-side; don't deliver it to a phone that comes online later.
+        ttl: 60_000,
+      },
+    });
+    res.responses.forEach((r, i) => {
+      if (!r.success && r.error?.code === "messaging/registration-token-not-registered") {
+        void prisma.device.updateMany({
+          where: { pushToken: groupTokens[i] },
+          data: { pushToken: null },
+        });
+      }
+    });
+  }
 }
 
 /** Thin wake for offline invitees when a scheduled call is created. */

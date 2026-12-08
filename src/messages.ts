@@ -344,6 +344,7 @@ export function toMessageDto(msg: MessageWithExtras, viewerId?: string) {
     edited_at: msg.editedAt?.toISOString() ?? null,
     view_once: msg.viewOnce,
     reply_to: replyPreview(msg.replyTo),
+    status_reply: type === "TEXT" ? (asRecord(payload)?.status_reply ?? null) : null,
     forwarded: msg.forwarded,
     reactions: reactionSummaries(msg.reactions),
     starred: viewerId ? Boolean(msg.stars?.some((s) => s.userId === viewerId)) : false,
