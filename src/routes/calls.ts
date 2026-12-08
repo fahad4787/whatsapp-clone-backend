@@ -9,7 +9,7 @@ import { notifyIncomingCall } from "../push/fcm.js";
 import { callBus } from "../realtime/callBus.js";
 import { realtimeHub } from "../realtime/hub.js";
 
-const RING_TTL_MS = 60_000;
+const RING_TTL_MS = 45_000;
 
 type CallRow = Awaited<ReturnType<typeof loadCall>>;
 
