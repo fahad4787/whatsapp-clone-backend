@@ -224,6 +224,7 @@ export async function messageRoutes(app: FastifyInstance) {
       .object({
         text: z.string().trim().max(4000).optional(),
         client_id: z.string().min(1).max(80).optional(),
+        as_document: z.boolean().optional(),
         view_once: z.boolean().optional(),
         attachment: attachmentSchema,
         reply_to: z
@@ -332,6 +333,8 @@ export async function messageRoutes(app: FastifyInstance) {
 
     const att = parsed.data.attachment;
     let msgType: MessageType = att ? messageTypeFromMime(att.mime) : "TEXT";
+    // "Send as document": keep photos/videos as plain files (no media bubble).
+    if (att && parsed.data.as_document) msgType = "FILE";
     let payload: Prisma.InputJsonValue | undefined;
     let text = parsed.data.text?.trim() || null;
 
