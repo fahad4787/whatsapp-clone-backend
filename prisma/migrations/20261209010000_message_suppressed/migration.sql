@@ -1,0 +1,1 @@
+ALTER TABLE "Message" ADD COLUMN "suppressed" BOOLEAN NOT NULL DEFAULT false;

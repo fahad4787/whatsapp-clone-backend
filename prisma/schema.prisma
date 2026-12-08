@@ -285,6 +285,8 @@ model Message {
   expiresAt             DateTime?
   editedAt              DateTime?
   viewOnce              Boolean       @default(false)
+  /// Sent while a block was active: stored for the sender (single tick) but never shown to the recipient.
+  suppressed            Boolean       @default(false)
   createdAt             DateTime      @default(now())
   updatedAt             DateTime      @updatedAt
 

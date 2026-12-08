@@ -114,7 +114,16 @@ describe("Wave 11 archive / mute / pin / block / search", () => {
       headers: { authorization: `Bearer ${userB.access}` },
       payload: { text: "should fail", client_id: `w11b-${Date.now()}` },
     });
-    expect(blockedSend.statusCode).toBe(403);
+    // Blocked sends are accepted (single tick for the sender) but never reach the blocker.
+    expect(blockedSend.statusCode).toBe(201);
+    const hiddenFromBlocker = await app.inject({
+      method: "GET",
+      url: `/api/conversations/${conversationId}/messages`,
+      headers: { authorization: `Bearer ${userA.access}` },
+    });
+    expect(
+      hiddenFromBlocker.json().items.some((m: { text?: string }) => m.text === "should fail"),
+    ).toBe(false);
 
     const blocks = await app.inject({
       method: "GET",

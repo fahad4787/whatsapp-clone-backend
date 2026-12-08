@@ -13,3 +13,8 @@ export async function isBlockedEitherWay(userA: string, userB: string): Promise<
   });
   return Boolean(row);
 }
+
+/** Prisma where-fragment: hide messages that were sent to this user while a block was active. */
+export function notSuppressedFor(userId: string) {
+  return { NOT: { suppressed: true, senderId: { not: userId } } };
+}

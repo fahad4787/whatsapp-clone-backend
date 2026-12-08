@@ -1,3 +1,4 @@
+import { notSuppressedFor } from "../blocks.js";
 import { createWriteStream } from "node:fs";
 import { mkdir, unlink } from "node:fs/promises";
 import path from "node:path";
@@ -1087,6 +1088,7 @@ export async function meRoutes(app: FastifyInstance) {
       const messages = await prisma.message.findMany({
         where: {
           conversationId: conv.id,
+          ...notSuppressedFor(userId),
           hides: { none: { userId } },
           ...(mem.clearedAt ? { createdAt: { gt: mem.clearedAt } } : {}),
         },

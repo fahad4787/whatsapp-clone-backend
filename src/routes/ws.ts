@@ -3,6 +3,7 @@ import type { WebSocket } from "ws";
 import { z } from "zod";
 import { verifyAccessToken } from "../auth/jwt.js";
 import { prisma } from "../db.js";
+import { isBlockedEitherWay } from "../blocks.js";
 import { broadcastUserPresence, presenceSnapshot } from "../presenceBroadcast.js";
 import { realtimeHub, type RealtimeFrame } from "../realtime/hub.js";
 
@@ -133,6 +134,15 @@ export async function wsRoutes(app: FastifyInstance) {
           if (!parsed.success) return;
           const member = await assertMember(parsed.data.conversation_id, userId);
           if (!member) return;
+          // Blocked either way: never leak typing to the other side.
+          const typingConv = await prisma.conversation.findUnique({
+            where: { id: parsed.data.conversation_id },
+            select: { type: true, members: { select: { userId: true } } },
+          });
+          if (typingConv?.type === "DIRECT") {
+            const typingPeer = typingConv.members.find((m) => m.userId !== userId)?.userId;
+            if (typingPeer && (await isBlockedEitherWay(userId, typingPeer))) return;
+          }
           realtimeHub.toRoom(
             parsed.data.conversation_id,
             {

@@ -4,7 +4,7 @@ import path from "node:path";
 import { pipeline } from "node:stream/promises";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
-import { isBlockedEitherWay } from "../blocks.js";
+import { isBlockedEitherWay, notSuppressedFor } from "../blocks.js";
 import { directKeyFor, toConversationDtoAsync } from "../conversations.js";
 import { prisma } from "../db.js";
 import { mirrorUpload } from "../fileStore.js";
@@ -26,10 +26,22 @@ const memberInclude = {
   messages: { orderBy: { createdAt: "desc" as const }, take: 1 },
 } as const;
 
-async function loadConversation(id: string) {
+/** Same as [memberInclude] but the last message hides anything suppressed by a block for this viewer. */
+function memberIncludeFor(viewerId: string) {
+  return {
+    members: { include: { user: true } },
+    messages: {
+      where: notSuppressedFor(viewerId),
+      orderBy: { createdAt: "desc" as const },
+      take: 1,
+    },
+  } as const;
+}
+
+async function loadConversation(id: string, viewerId?: string) {
   return prisma.conversation.findUnique({
     where: { id },
-    include: memberInclude,
+    include: viewerId ? memberIncludeFor(viewerId) : memberInclude,
   });
 }
 
@@ -50,6 +62,7 @@ function countUnread(
     where: {
       conversationId: member.conversationId,
       senderId: { not: userId },
+      ...notSuppressedFor(userId),
       deletedForEveryoneAt: null,
       hides: { none: { userId } },
       receipts: { none: { userId, readAt: { not: null } } },
@@ -66,7 +79,7 @@ export async function conversationRoutes(app: FastifyInstance) {
     const memberships = await prisma.conversationMember.findMany({
       where: { userId },
       include: {
-        conversation: { include: memberInclude },
+        conversation: { include: memberIncludeFor(userId) },
       },
       orderBy: [
         { pinnedAt: "desc" },
@@ -99,7 +112,7 @@ export async function conversationRoutes(app: FastifyInstance) {
   app.get("/api/conversations/:id", { preHandler: requireUser }, async (req, reply) => {
     const userId = (req as typeof req & { userId: string }).userId;
     const { id } = req.params as { id: string };
-    const conv = await loadConversation(id);
+    const conv = await loadConversation(id, userId);
     if (!conv || !conv.members.some((m) => m.userId === userId)) {
       return reply.code(404).send({ error: "not_found" });
     }
@@ -699,6 +712,7 @@ export async function conversationRoutes(app: FastifyInstance) {
     const messages = await prisma.message.findMany({
       where: {
         conversationId: id,
+        ...notSuppressedFor(userId),
         hides: { none: { userId } },
         ...(membership.clearedAt ? { createdAt: { gt: membership.clearedAt } } : {}),
       },

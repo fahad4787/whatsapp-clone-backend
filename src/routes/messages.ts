@@ -2,7 +2,7 @@ import type { FastifyInstance } from "fastify";
 import { Prisma } from "@prisma/client";
 import { z } from "zod";
 import { prisma } from "../db.js";
-import { isBlockedEitherWay } from "../blocks.js";
+import { isBlockedEitherWay, notSuppressedFor } from "../blocks.js";
 import { firstUrlInText, unfurlUrl } from "../linkPreview.js";
 import { messageTypeFromMime, previewForType } from "../mediaTypes.js";
 import {
@@ -137,6 +137,7 @@ export async function messageRoutes(app: FastifyInstance) {
     const rowsRaw = await prisma.message.findMany({
       where: {
         conversationId: id,
+        ...notSuppressedFor(userId),
         hides: { none: { userId } },
         deletedForEveryoneAt: search ? null : undefined,
         OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }],
@@ -166,6 +167,7 @@ export async function messageRoutes(app: FastifyInstance) {
       const toDeliver = await prisma.message.findMany({
         where: {
           conversationId: id,
+          ...notSuppressedFor(userId),
           senderId: { not: userId },
           status: "SENT",
           deletedForEveryoneAt: null,
@@ -176,6 +178,7 @@ export async function messageRoutes(app: FastifyInstance) {
       const toReceipt = await prisma.message.findMany({
         where: {
           conversationId: id,
+          ...notSuppressedFor(userId),
           senderId: { not: userId },
           deletedForEveryoneAt: null,
           receipts: { none: { userId, deliveredAt: { not: null } } },
@@ -291,10 +294,13 @@ export async function messageRoutes(app: FastifyInstance) {
     if (conv?.type === "GROUP" && conv.onlyAdminsCanSend && member.role !== "ADMIN") {
       return reply.code(403).send({ error: "admins_only" });
     }
+    // Blocked either way: WhatsApp-style — the message is kept for the sender (one tick) but is
+    // never delivered, notified, or shown to the other side, even after an unblock.
+    let suppressed = false;
     if (conv?.type === "DIRECT") {
-      const peerId = conv.members.find((m) => m.userId !== userId)?.userId;
-      if (peerId && (await isBlockedEitherWay(userId, peerId))) {
-        return reply.code(403).send({ error: "blocked" });
+      const blockPeerId = conv.members.find((m) => m.userId !== userId)?.userId;
+      if (blockPeerId && (await isBlockedEitherWay(userId, blockPeerId))) {
+        suppressed = true;
       }
     }
 
@@ -387,8 +393,16 @@ export async function messageRoutes(app: FastifyInstance) {
         replyToId,
         expiresAt,
         viewOnce,
+        suppressed,
       },
     });
+
+    if (suppressed) {
+      const sentDto = await loadMessageDto(created.id, userId);
+      if (!sentDto) return reply.code(500).send({ error: "create_failed" });
+      realtimeHub.toUser(userId, { type: "message", data: sentDto });
+      return reply.code(201).send(sentDto);
+    }
 
     await prisma.conversation.update({
       where: { id },
@@ -471,6 +485,7 @@ export async function messageRoutes(app: FastifyInstance) {
     const rows = await prisma.message.findMany({
       where: {
         conversationId: id,
+        ...notSuppressedFor(userId),
         type: { in: [...types] },
         deletedForEveryoneAt: null,
         attachment: { not: Prisma.DbNull },
@@ -497,6 +512,7 @@ export async function messageRoutes(app: FastifyInstance) {
     }
     const base = {
       conversationId: id,
+      ...notSuppressedFor(userId),
       deletedForEveryoneAt: null,
       attachment: { not: Prisma.DbNull },
       viewOnce: false,
@@ -536,6 +552,7 @@ export async function messageRoutes(app: FastifyInstance) {
     const toRead = await prisma.message.findMany({
       where: {
         conversationId: id,
+        ...notSuppressedFor(userId),
         senderId: { not: userId },
         status: { in: ["SENT", "DELIVERED"] },
         deletedForEveryoneAt: null,
@@ -545,6 +562,7 @@ export async function messageRoutes(app: FastifyInstance) {
     const toReceipt = await prisma.message.findMany({
       where: {
         conversationId: id,
+        ...notSuppressedFor(userId),
         senderId: { not: userId },
         deletedForEveryoneAt: null,
         receipts: { none: { userId, readAt: { not: null } } },
@@ -583,6 +601,7 @@ export async function messageRoutes(app: FastifyInstance) {
     const messages = await prisma.message.findMany({
       where: {
         id: { in: parsed.data.message_ids },
+        ...notSuppressedFor(userId),
         senderId: { not: userId },
         deletedForEveryoneAt: null,
       },
