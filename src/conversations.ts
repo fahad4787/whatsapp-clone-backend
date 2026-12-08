@@ -110,6 +110,40 @@ export async function toConversationDtoAsync(
       : undefined;
   const flags = await blockFlagsForDirect(viewerId, peerId);
   const dto = toConversationDto(conv, viewerId, unreadCount, flags);
+  // Profile photo / About privacy (target's setting; "contacts" = shares a direct chat).
+  const others = conv.members.map((m) => m.user).filter((u) => u.id !== viewerId);
+  const directs = await prisma.conversation.findMany({
+    where: { directKey: { in: others.map((u) => directKeyFor(viewerId, u.id)) } },
+    select: { directKey: true },
+  });
+  const contactKeys = new Set(directs.map((d) => d.directKey));
+  const allowed = (u: User, level: string) =>
+    level === "everyone" || (level === "contacts" && contactKeys.has(directKeyFor(viewerId, u.id)));
+  const hidden = new Map<string, { photo: boolean; about: boolean }>();
+  for (const u of others) {
+    hidden.set(u.id, {
+      photo: !allowed(u, u.profilePhotoPrivacy),
+      about: !allowed(u, u.aboutPrivacy),
+    });
+  }
+  if (dto.peer && peerId) {
+    const h = hidden.get(peerId);
+    if (h?.photo) {
+      dto.peer.avatar_url = null as unknown as string;
+      dto.peer.avatar_thumb = null as unknown as string;
+      dto.avatar_url = null;
+      dto.avatar_thumb = null;
+    }
+    if (h?.about) dto.peer.about = null as unknown as string;
+  }
+  for (const m of dto.members) {
+    const h = hidden.get(m.user.id);
+    if (h?.photo) {
+      m.user.avatar_url = null;
+      m.user.avatar_thumb = null;
+    }
+    if (h?.about) m.user.about = null as unknown as string;
+  }
   if (dto.peer && peerId && !flags.blocked_by_me && !flags.blocked_me) {
     const { canSeePresence } = await import("./privacy.js");
     const [allowLastSeen, allowOnline] = await Promise.all([
