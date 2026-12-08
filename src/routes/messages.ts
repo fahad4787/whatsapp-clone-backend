@@ -356,7 +356,7 @@ export async function messageRoutes(app: FastifyInstance) {
     }
 
     const viewOnce = Boolean(parsed.data.view_once);
-    if (viewOnce && !(att && msgType === "IMAGE")) {
+    if (viewOnce && !(att && (msgType === "IMAGE" || msgType === "VIDEO"))) {
       return reply.code(400).send({ error: "view_once_requires_image" });
     }
 
