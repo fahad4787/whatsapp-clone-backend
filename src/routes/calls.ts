@@ -485,6 +485,86 @@ export async function callRoutes(app: FastifyInstance) {
     return toCallDto(call);
   });
 
+  // Add people to a call that is already running (WhatsApp "Add participant").
+  app.post("/api/calls/:id/invite", { preHandler: requireUser }, async (req, reply) => {
+    const userId = (req as typeof req & { userId: string }).userId;
+    const { id } = req.params as { id: string };
+    const parsed = z
+      .object({ user_ids: z.array(z.string().min(1)).min(1).max(8) })
+      .safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(400).send({ error: "invalid_body" });
+
+    const call = await loadCall(id);
+    if (!call) return reply.code(404).send({ error: "not_found" });
+    const mine = call.participants.find((p) => p.userId === userId);
+    if (!mine || mine.status !== "JOINED") return reply.code(403).send({ error: "forbidden" });
+    if (!["RINGING", "ACTIVE"].includes(call.status)) {
+      return reply.code(409).send({ error: "call_not_active" });
+    }
+
+    const ids = [...new Set(parsed.data.user_ids)].filter((u) => u !== userId);
+    const blocks = await prisma.block.findMany({
+      where: {
+        OR: [
+          { blockerId: userId, blockedId: { in: ids } },
+          { blockerId: { in: ids }, blockedId: userId },
+        ],
+      },
+    });
+    const blockedIds = new Set(blocks.flatMap((b) => [b.blockerId, b.blockedId]));
+    const targets = ids.filter((u) => {
+      if (blockedIds.has(u)) return false;
+      const existing = call.participants.find((p) => p.userId === u);
+      return !existing || !["JOINED", "RINGING"].includes(existing.status);
+    });
+    const active = call.participants.filter((p) => ["JOINED", "RINGING"].includes(p.status)).length;
+    if (targets.length === 0) return reply.code(400).send({ error: "no_valid_users" });
+    if (active + targets.length > 9) return reply.code(400).send({ error: "too_many_participants" });
+
+    for (const u of targets) {
+      await prisma.callParticipant.upsert({
+        where: { callId_userId: { callId: id, userId: u } },
+        create: { callId: id, userId: u, status: "RINGING" },
+        update: { status: "RINGING", joinedAt: null, leftAt: null, ringingAt: null },
+      });
+    }
+    await prisma.call.update({
+      where: { id },
+      data: { kind: "group", expiresAt: new Date(Date.now() + RING_TTL_MS) },
+    });
+    const after = await loadCall(id);
+    if (!after) return reply.code(500).send({ error: "invite_failed" });
+
+    for (const u of targets) {
+      realtimeHub.toUser(u, { type: "call.incoming", data: toCallDto(after) });
+    }
+    void notifyIncomingCall({
+      calleeIds: targets,
+      callId: after.id,
+      media: after.media.toLowerCase(),
+      callerName: after.initiator.displayName || after.initiator.phone || "Aivora",
+      conversationId: after.conversationId,
+      initiatorId: after.initiatorId,
+    }).catch(() => undefined);
+    // Everyone already in the call sees the new people as "Calling".
+    notifyUsers(
+      after,
+      after.participants.filter((p) => !targets.includes(p.userId)).map((p) => p.userId),
+      "call.updated",
+    );
+    setTimeout(() => {
+      void (async () => {
+        await prisma.callParticipant.updateMany({
+          where: { callId: id, userId: { in: targets }, status: "RINGING" },
+          data: { status: "MISSED", leftAt: new Date() },
+        });
+        callBus.changed();
+      })();
+    }, RING_TTL_MS);
+    callBus.changed();
+    return reply.code(200).send(toCallDto(after));
+  });
+
   app.post("/api/calls/:id/:action", { preHandler: requireUser }, async (req, reply) => {
     if (!livekitConfigured()) {
       return reply.code(503).send({ error: "livekit_not_configured" });
