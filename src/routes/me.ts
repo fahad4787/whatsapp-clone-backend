@@ -269,6 +269,9 @@ export async function meRoutes(app: FastifyInstance) {
           : {}),
       },
     });
+    if (parsed.data.profile_photo !== undefined || parsed.data.about !== undefined) {
+      void broadcastProfileUpdate(userId);
+    }
     const statusIds = Array.isArray(user.statusPrivacyIds)
       ? (user.statusPrivacyIds as string[])
       : [];

@@ -86,14 +86,25 @@ export async function broadcastProfileUpdate(userId: string) {
       select: { userId: true },
       distinct: ["userId"],
     });
+    // Photo / About are filtered per viewer by the owner's privacy setting.
+    const directs = await prisma.conversation.findMany({
+      where: {
+        directKey: { in: peers.map((p) => [userId, p.userId].sort().join(":")) },
+      },
+      select: { directKey: true },
+    });
+    const contactKeys = new Set(directs.map((d) => d.directKey));
     for (const p of peers) {
+      if (!realtimeHub.isOnline(p.userId)) continue;
+      const isContact = contactKeys.has([userId, p.userId].sort().join(":"));
+      const ok = (level: string) => level === "everyone" || (level === "contacts" && isContact);
       realtimeHub.toUser(p.userId, {
         type: "profile",
         data: {
           user_id: userId,
           display_name: user.displayName,
-          about: user.about,
-          avatar_url: user.avatarUrl,
+          about: ok(user.aboutPrivacy) ? user.about : null,
+          avatar_url: ok(user.profilePhotoPrivacy) ? user.avatarUrl : null,
         },
       });
     }
