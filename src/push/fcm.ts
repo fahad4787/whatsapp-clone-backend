@@ -95,27 +95,35 @@ export async function notifyNewMessage(opts: {
   }
 
   const preview = opts.preview.slice(0, 180);
+  const [conv, sender] = await Promise.all([
+    prisma.conversation.findUnique({
+      where: { id: opts.conversationId },
+      select: { type: true, title: true, avatarUrl: true },
+    }),
+    prisma.user.findUnique({
+      where: { id: opts.senderId },
+      select: { displayName: true, avatarUrl: true },
+    }),
+  ]);
+  const isGroup = conv?.type === "GROUP";
+  const title = (isGroup ? conv?.title : sender?.displayName) || "Aivora";
+  const avatar = (isGroup ? conv?.avatarUrl : sender?.avatarUrl) || "";
+  const body = isGroup && sender?.displayName ? `${sender.displayName}: ${preview}` : preview;
+  // Data-only on purpose: with a `notification` block Android draws a plain app-icon
+  // notification itself when the app is closed, so the contact's photo/name can't be used.
   const res: BatchResponse = await getMessaging(app).sendEachForMulticast({
     tokens,
-    notification: {
-      title: "Aivora",
-      body: preview,
-    },
     data: {
       type: "message",
       conversation_id: opts.conversationId,
       message_id: opts.messageId,
-      title: "Aivora",
-      preview,
+      title,
+      preview: body,
+      avatar_url: avatar,
+      is_group: isGroup ? "1" : "0",
     },
     android: {
       priority: "high",
-      notification: {
-        channelId: "messages",
-        priority: "high",
-        defaultSound: true,
-        defaultVibrateTimings: true,
-      },
     },
   });
 
