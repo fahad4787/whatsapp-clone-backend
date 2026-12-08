@@ -66,36 +66,25 @@ export async function notifyNewMessage(opts: {
     },
     select: { userId: true, mutedUntil: true },
   });
-  // Push unless chat is open or muted for this member.
-  const notifyUserIds = members
-    .filter((m) => !m.mutedUntil || m.mutedUntil.getTime() <= now.getTime())
-    .map((m) => m.userId)
-    .filter((id) => !realtimeHub.isInRoom(id, opts.conversationId));
-  if (notifyUserIds.length === 0) return;
+  const away = members.filter((m) => !realtimeHub.isInRoom(m.userId, opts.conversationId));
+  const isMuted = (m: { mutedUntil: Date | null }) =>
+    Boolean(m.mutedUntil && m.mutedUntil.getTime() > now.getTime());
+  const notifyUserIds = away.filter((m) => !isMuted(m)).map((m) => m.userId);
+  // Muted members get no notification but still need a silent wake so their phone can
+  // report "delivered" (double tick for the sender) without opening the chat.
+  const silentUserIds = away.filter(isMuted).map((m) => m.userId);
+  if (notifyUserIds.length === 0 && silentUserIds.length === 0) return;
+  if (!fcmEnabled() || !app) return;
+  const msg = app;
 
-  const devices = await prisma.device.findMany({
-    where: {
-      userId: { in: notifyUserIds },
-      pushToken: { not: null },
-    },
-    select: { id: true, pushToken: true },
-  });
-  const tokens = devices
-    .map((d) => d.pushToken)
-    .filter((t): t is string => Boolean(t));
-  if (tokens.length === 0) return;
-
-  if (!fcmEnabled() || !app) {
-    console.info("[fcm] skip send (not configured)", {
-      conversationId: opts.conversationId,
-      tokens: tokens.length,
-      preview: opts.preview.slice(0, 80),
-    });
-    return;
-  }
-
-  const preview = opts.preview.slice(0, 180);
-  const [conv, sender] = await Promise.all([
+  const [devices, conv, sender] = await Promise.all([
+    prisma.device.findMany({
+      where: {
+        userId: { in: [...notifyUserIds, ...silentUserIds] },
+        pushToken: { not: null },
+      },
+      select: { userId: true, pushToken: true },
+    }),
     prisma.conversation.findUnique({
       where: { id: opts.conversationId },
       select: { type: true, title: true, avatarUrl: true },
@@ -105,37 +94,69 @@ export async function notifyNewMessage(opts: {
       select: { displayName: true, avatarUrl: true },
     }),
   ]);
+  const loud = new Set(notifyUserIds);
+  const tokensFor = (pred: (uid: string) => boolean) =>
+    devices
+      .filter((d) => pred(d.userId))
+      .map((d) => d.pushToken)
+      .filter((t): t is string => Boolean(t));
+  const tokens = tokensFor((u) => loud.has(u));
+  const silentTokens = tokensFor((u) => !loud.has(u));
+
+  const preview = opts.preview.slice(0, 180);
   const isGroup = conv?.type === "GROUP";
   const title = (isGroup ? conv?.title : sender?.displayName) || "Aivora";
   const avatar = (isGroup ? conv?.avatarUrl : sender?.avatarUrl) || "";
   const body = isGroup && sender?.displayName ? `${sender.displayName}: ${preview}` : preview;
-  // Data-only on purpose: with a `notification` block Android draws a plain app-icon
-  // notification itself when the app is closed, so the contact's photo/name can't be used.
-  const res: BatchResponse = await getMessaging(app).sendEachForMulticast({
-    tokens,
-    data: {
-      type: "message",
-      conversation_id: opts.conversationId,
-      message_id: opts.messageId,
-      title,
-      preview: body,
-      avatar_url: avatar,
-      is_group: isGroup ? "1" : "0",
-    },
-    android: {
-      priority: "high",
-    },
-  });
+  const dead: string[] = [];
+  const collect = (res: BatchResponse, list: string[]) =>
+    res.responses.forEach((r, i) => {
+      if (!r.success && r.error?.code === "messaging/registration-token-not-registered") {
+        dead.push(list[i]);
+      }
+    });
 
-  res.responses.forEach((r, i) => {
-    if (!r.success && r.error?.code === "messaging/registration-token-not-registered") {
-      const token = tokens[i];
-      void prisma.device.updateMany({
-        where: { pushToken: token },
-        data: { pushToken: null },
-      });
-    }
-  });
+  const sends: Promise<void>[] = [];
+  if (silentTokens.length > 0) {
+    sends.push(
+      getMessaging(msg)
+        .sendEachForMulticast({
+          tokens: silentTokens,
+          data: {
+            type: "message_silent",
+            conversation_id: opts.conversationId,
+            message_id: opts.messageId,
+          },
+          android: { priority: "high", ttl: 60_000 },
+        })
+        .then((r) => collect(r, silentTokens)),
+    );
+  }
+  if (tokens.length > 0) {
+    // Data-only on purpose: with a `notification` block Android draws a plain app-icon
+    // notification itself when the app is closed, so the contact's photo/name can't be used.
+    sends.push(
+      getMessaging(msg)
+        .sendEachForMulticast({
+          tokens,
+          data: {
+            type: "message",
+            conversation_id: opts.conversationId,
+            message_id: opts.messageId,
+            title,
+            preview: body,
+            avatar_url: avatar,
+            is_group: isGroup ? "1" : "0",
+          },
+          android: { priority: "high", ttl: 120_000 },
+        })
+        .then((r) => collect(r, tokens)),
+    );
+  }
+  await Promise.all(sends);
+  for (const token of dead) {
+    void prisma.device.updateMany({ where: { pushToken: token }, data: { pushToken: null } });
+  }
 }
 
 /** Wake callees who have no open WebSocket (cold start / background). */
